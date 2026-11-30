@@ -456,6 +456,112 @@ static void test_cf_drop_does_not_break_siblings(void){
   dbRemove(p);
 }
 
+/*
+** Test 14: a store whose creation was interrupted by an older SNKV is
+** repaired on the next read-write open.
+**
+** Bug: kvstore_open_v2 built a new store with two commits: the default CF
+** table (meta[1]), then the CF metadata table (meta[3]).  A power loss
+** between them left a store that opened and passed kvstore_integrity_check,
+** but with meta[3] == 0 every column-family call returned KVSTORE_CORRUPT,
+** for good.  Found by sqlitetopg's power-loss test of its state store.
+**
+** The fix creates both tables in one transaction, and repairs such a
+** store on open: it adds the missing (empty) CF metadata table.  A
+** read-only open cannot repair it and fails with KVSTORE_READONLY.
+**
+** The fixture is that exact file, made by SNKV 0.9.0 (75a051e) with the
+** power cut between the two commits and the WAL checkpointed afterwards
+** (WAL mode, 4 KB pages, 3 pages: header, pointer map, empty default CF
+** at page 3; meta[1] = 3, meta[3] = 0).  Only its non-zero 16-byte rows are
+** listed here.
+*/
+static const struct { int off; unsigned char b[16]; } kHalfInit[] = {
+  {     0, {0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x20, 0x66, 0x6f, 0x72, 0x6d, 0x61, 0x74, 0x20, 0x33, 0x00} },
+  {    16, {0x10, 0x00, 0x02, 0x02, 0x00, 0x40, 0x20, 0x20, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03} },
+  {    32, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00} },
+  {    48, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00} },
+  {    64, {0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00} },
+  {    80, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02} },
+  {    96, {0x00, 0x2e, 0x8d, 0xfa, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00} },
+  {  4096, {0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00} },
+  {  8192, {0x0a, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00} },
+};
+
+static int writeHalfInitStore(const char *p){
+  static unsigned char img[3 * 4096];
+  memset(img, 0, sizeof img);
+  for(size_t i = 0; i < sizeof kHalfInit / sizeof kHalfInit[0]; i++){
+    memcpy(img + kHalfInit[i].off, kHalfInit[i].b, 16);
+  }
+  dbRemove(p);
+  FILE *f = fopen(p, "wb");
+  if( !f ) return 0;
+  size_t n = fwrite(img, 1, sizeof img, f);
+  return fclose(f) == 0 && n == sizeof img;
+}
+
+static void test_interrupted_init_is_repaired(void){
+  printf("\nTest 14: store with an interrupted creation is repaired on open\n");
+  const char *p = "reg14.db";
+  KVStoreConfig cfg;
+  KVStore *kv = NULL;
+  KVColumnFamily *cf = NULL;
+  char **names = NULL;
+  int n = -1, rc;
+  if( !writeHalfInitStore(p) ){ check("write fixture", 0); return; }
+
+  /* Read-only: cannot repair, so it must refuse (not report corruption). */
+  memset(&cfg, 0, sizeof cfg);
+  cfg.journalMode = KVSTORE_JOURNAL_WAL;
+  cfg.readOnly = 1;
+  rc = kvstore_open_v2(p, &kv, &cfg);
+  ASSERT("read-only open refused with KVSTORE_READONLY", rc == KVSTORE_READONLY);
+  if( kv ){ kvstore_close(kv); kv = NULL; }
+
+  /* Read-write: repaired. */
+  cfg.readOnly = 0;
+  rc = kvstore_open_v2(p, &kv, &cfg);
+  ASSERT("read-write open succeeds", rc == KVSTORE_OK && kv);
+  if( !kv ){ dbRemove(p); return; }
+  rc = kvstore_cf_list(kv, &names, &n);
+  ASSERT("cf_list works (no named CFs)", rc == KVSTORE_OK && n == 0);
+  if( names ){ for(int i = 0; i < n; i++) snkv_free(names[i]); snkv_free(names); names = NULL; }
+  ASSERT("cf_open of a missing CF is NOTFOUND, not CORRUPT",
+         kvstore_cf_open(kv, "users", &cf) == KVSTORE_NOTFOUND);
+  ASSERT("cf_create works", kvstore_cf_create(kv, "users", &cf) == KVSTORE_OK && cf);
+  ASSERT("cf put", cf && kvstore_cf_put(cf, "k", 1, "v", 1) == KVSTORE_OK);
+  if( cf ){ kvstore_cf_close(cf); cf = NULL; }
+  ASSERT("default CF put", kvstore_put(kv, "d", 1, "x", 1) == KVSTORE_OK);
+  ASSERT("TTL put (uses internal CFs)",
+         kvstore_put_ttl(kv, "t", 1, "y", 1, kvstore_now_ms() + 60000) == KVSTORE_OK);
+  {
+    char *m = NULL;
+    rc = kvstore_integrity_check(kv, &m);
+    ASSERT("integrity check passes after the repair", rc == KVSTORE_OK);
+    if( m ) snkv_free(m);
+  }
+  kvstore_close(kv); kv = NULL;
+
+  /* Reopen: everything is still there, and read-only now works too. */
+  cfg.readOnly = 1;
+  rc = kvstore_open_v2(p, &kv, &cfg);
+  ASSERT("read-only reopen after the repair", rc == KVSTORE_OK && kv);
+  if( kv ){
+    void *v = NULL; int nv = 0;
+    ASSERT("CF survives reopen", kvstore_cf_open(kv, "users", &cf) == KVSTORE_OK && cf);
+    if( cf ){
+      ASSERT("CF value survives reopen", kvstore_cf_get(cf, "k", 1, &v, &nv) == KVSTORE_OK && nv == 1);
+      if( v ){ snkv_free(v); v = NULL; }
+      kvstore_cf_close(cf);
+    }
+    ASSERT("default CF value survives reopen", kvstore_get(kv, "d", 1, &v, &nv) == KVSTORE_OK && nv == 1);
+    if( v ) snkv_free(v);
+    kvstore_close(kv);
+  }
+  dbRemove(p);
+}
+
 int main(void){
   printf("=== test_regressions ===\n");
   test_ttl_overwrite_not_doubled();
@@ -471,6 +577,7 @@ int main(void){
   test_write_fail_restores_read();
   test_kvstore_open_is_functional();
   test_cf_drop_does_not_break_siblings();
+  test_interrupted_init_is_repaired();
   printf("\n--- %d passed, %d failed ---\n", passed, failed);
   return (failed > 0) ? 1 : 0;
 }

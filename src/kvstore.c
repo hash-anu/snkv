@@ -1018,81 +1018,57 @@ static int kvstoreMetaFindSlot(
 }
 
 /*
-** Initialize CF metadata table (caller must hold mutex)
+** Create whatever part of the store's skeleton is missing, in ONE write
+** transaction (caller must hold mutex):
+**   - the default CF table, root in meta[META_DEFAULT_CF_ROOT];
+**   - the CF metadata table, root in meta[META_CF_METADATA_ROOT], with
+**     meta[META_CF_COUNT] = 1 (the default CF).
+**
+** A new store used to be built with two commits (default CF, then the CF
+** metadata table).  A power loss between them left a store whose default
+** CF existed but whose CF metadata table did not: it opened and passed
+** kvstore_integrity_check, yet every column-family call failed with
+** KVSTORE_CORRUPT, for good.  Now a new store is created atomically, and a
+** store left in that state by an older version is repaired here: with no
+** CF metadata table there can be no named column families, so an empty
+** one (count 1) is exactly right, and the default CF's data is kept.
+**
+** The meta values are re-read under the write lock, so a connection that
+** loses a race to initialise the same new file uses the winner's tables.
+** On success *pDefaultRoot and *pMetaRoot hold the roots.
 */
-static int initCFMetadataTable(KVStore *pKV){
+static int kvstoreInitSkeleton(KVStore *pKV, u32 *pDefaultRoot, u32 *pMetaRoot){
   int rc;
-  Pgno pgno;
+  u32 dflt = 0, meta = 0;
+  Pgno pgno = 0;
 
   rc = sqlite3BtreeBeginTrans(pKV->pBt, 1, 0);
   if( rc != SQLITE_OK ) return rc;
+  sqlite3BtreeGetMeta(pKV->pBt, META_DEFAULT_CF_ROOT, &dflt);
+  sqlite3BtreeGetMeta(pKV->pBt, META_CF_METADATA_ROOT, &meta);
 
-  /* Create metadata table (INTKEY) */
-  rc = sqlite3BtreeCreateTable(pKV->pBt, &pgno, BTREE_INTKEY);
+  if( dflt == 0 ){
+    /* Default CF table (BLOBKEY: keys stored lexicographically). */
+    rc = sqlite3BtreeCreateTable(pKV->pBt, &pgno, BTREE_BLOBKEY);
+    if( rc == SQLITE_OK ) rc = sqlite3BtreeUpdateMeta(pKV->pBt, META_DEFAULT_CF_ROOT, pgno);
+    dflt = (u32)pgno;
+  }
+  if( rc == SQLITE_OK && meta == 0 ){
+    /* CF metadata table (INTKEY). */
+    rc = sqlite3BtreeCreateTable(pKV->pBt, &pgno, BTREE_INTKEY);
+    if( rc == SQLITE_OK ) rc = sqlite3BtreeUpdateMeta(pKV->pBt, META_CF_METADATA_ROOT, pgno);
+    if( rc == SQLITE_OK ) rc = sqlite3BtreeUpdateMeta(pKV->pBt, META_CF_COUNT, 1);
+    meta = (u32)pgno;
+  }
   if( rc != SQLITE_OK ){
     kvstoreBtreeRollback(pKV);
     return rc;
   }
-  pKV->iMetaTable = (int)pgno;
-
-  /* Store metadata table root in meta[3] */
-  rc = sqlite3BtreeUpdateMeta(pKV->pBt, META_CF_METADATA_ROOT, pgno);
-  if( rc != SQLITE_OK ){
-    kvstoreBtreeRollback(pKV);
-    return rc;
-  }
-
-  /* Initialize CF count to 1 (default CF) */
-  rc = sqlite3BtreeUpdateMeta(pKV->pBt, META_CF_COUNT, 1);
-  if( rc != SQLITE_OK ){
-    kvstoreBtreeRollback(pKV);
-    return rc;
-  }
-
-  rc = kvstoreBtreeCommit(pKV);
-  return rc;
-}
-
-/*
-** Create default column family (caller must hold mutex)
-*/
-static int createDefaultCF(KVStore *pKV){
-  int rc;
-  KVColumnFamily *pCF;
-  Pgno pgno;
-
-  rc = sqlite3BtreeBeginTrans(pKV->pBt, 1, 0);
+  rc = kvstoreBtreeCommit(pKV);   /* rolls back itself on failure */
   if( rc != SQLITE_OK ) return rc;
-
-  /* Create default CF table (BLOBKEY — keys stored lexicographically) */
-  rc = sqlite3BtreeCreateTable(pKV->pBt, &pgno, BTREE_BLOBKEY);
-  if( rc != SQLITE_OK ){
-    kvstoreBtreeRollback(pKV);
-    return rc;
-  }
-
-  /* Store in meta[1] for backward compatibility */
-  rc = sqlite3BtreeUpdateMeta(pKV->pBt, META_DEFAULT_CF_ROOT, pgno);
-  if( rc != SQLITE_OK ){
-    kvstoreBtreeRollback(pKV);
-    return rc;
-  }
-
-  rc = kvstoreBtreeCommit(pKV);
-  if( rc != SQLITE_OK ) return rc;
-
-  /* Create CF structure */
-  pCF = (KVColumnFamily*)sqlite3MallocZero(sizeof(KVColumnFamily));
-  if( !pCF ) return KVSTORE_NOMEM;
-
-  pCF->pKV = pKV;
-  pCF->zName = sqliteStrDup(DEFAULT_CF_NAME);
-  pCF->iTable = (int)pgno;
-  pCF->refCount = 1;
-
-
-  pKV->pDefaultCF = pCF;
-  return KVSTORE_OK;
+  *pDefaultRoot = dflt;
+  *pMetaRoot = meta;
+  return SQLITE_OK;
 }
 
 /* ======================================================================
@@ -1448,7 +1424,6 @@ int kvstore_open_v2(
   /* Check whether this is a new or existing database */
   u32 defaultCFRoot = 0;
   u32 cfMetaRoot    = 0;
-  int needsInit     = 0;
 
   rc = sqlite3BtreeBeginTrans(pKV->pBt, 0, 0);
   if( rc != SQLITE_OK ){
@@ -1462,35 +1437,35 @@ int kvstore_open_v2(
   sqlite3BtreeGetMeta(pKV->pBt, META_CF_METADATA_ROOT, &cfMetaRoot);
   kvstoreBtreeCommit(pKV);
 
-  if( defaultCFRoot == 0 ){
-    needsInit = 1;
-  }
-
-  if( needsInit ){
+  /* A new store (no default CF), or one whose creation was interrupted by
+  ** an older version (default CF but no CF metadata table): build what is
+  ** missing, atomically.  See kvstoreInitSkeleton(). */
+  if( defaultCFRoot == 0 || cfMetaRoot == 0 ){
     if( readOnly ){
-      /* Cannot initialise a brand-new database in read-only mode */
-      kvstoreSetError(pKV, "cannot open empty database read-only");
+      if( defaultCFRoot == 0 ){
+        /* Cannot initialise a brand-new database in read-only mode */
+        kvstoreSetError(pKV, "cannot open empty database read-only");
+      }else{
+        kvstoreSetError(pKV, "store was not fully initialised (its creation "
+                             "was interrupted); open it read-write once to "
+                             "repair it");
+      }
       kvstoreTeardownNoLock(pKV);
       sqlite3_mutex_free(pKV->pMutex);
       sqlite3_free(pKV);
       return KVSTORE_READONLY;
     }
-    rc = createDefaultCF(pKV);
+    rc = kvstoreInitSkeleton(pKV, &defaultCFRoot, &cfMetaRoot);
     if( rc != SQLITE_OK ){
       kvstoreTeardownNoLock(pKV);
       sqlite3_mutex_free(pKV->pMutex);
       sqlite3_free(pKV);
       return rc;
     }
-    rc = initCFMetadataTable(pKV);
-    if( rc != SQLITE_OK ){
-      kvstoreTeardownNoLock(pKV);
-      sqlite3_mutex_free(pKV->pMutex);
-      sqlite3_free(pKV);
-      return rc;
-    }
-  }else{
-    /* Existing database — open the default CF */
+  }
+
+  /* Open the default CF */
+  {
     KVColumnFamily *pCF = (KVColumnFamily*)sqlite3MallocZero(sizeof(KVColumnFamily));
     if( !pCF ){
       kvstoreTeardownNoLock(pKV);
@@ -2484,10 +2459,10 @@ int kvstoreRenameHiddenCF(KVStore *pKV, const char *zOld, const char *zNew){
   }
 
   kvstoreFreeCursor(pCur);
-  kvstoreBtreeCommit(pKV); pKV->inTrans = 0;
+  rc = kvstoreBtreeCommit(pKV); pKV->inTrans = 0;   /* rolls back on failure */
   if( sqlite3BtreeBeginTrans(pKV->pBt, 0, 0)==SQLITE_OK ) pKV->inTrans = 1;
   KV_LEAVE(pKV);
-  return KVSTORE_OK;
+  return rc;   /* a failed commit is not a rename */
 
 rename_fail:
   if( pCur ) kvstoreFreeCursor(pCur);

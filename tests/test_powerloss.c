@@ -20,7 +20,8 @@
 **     any order a disk could produce: once a newer write's sector is kept,
 **     older writes to that sector are kept too,
 ** and the store is reopened through the real VFS and must
-**   1. open, pass kvstore_integrity_check, and
+**   1. open, pass kvstore_integrity_check, stay usable (a column family
+**      can be created and dropped), and
 **   2. hold exactly the contents after some committed transaction:
 **        sync FULL  : the last commit that returned OK, or the one that was
 **                     in flight when the power went;
@@ -494,8 +495,18 @@ static int readState(KVStore *kv, State *s, char *why, size_t nWhy){
   static unsigned char want[MAXVAL];
   KVColumnFamily *cfs[NS] = { 0, 0, 0 };
   memset(s, 0, sizeof *s);
-  s->cf1 = kvstore_cf_open(kv, "cf1", &cfs[1]) == KVSTORE_OK;
-  s->cf2 = kvstore_cf_open(kv, "cf2", &cfs[2]) == KVSTORE_OK;
+  /* A CF either exists or is NOTFOUND; any other result (e.g. CORRUPT from
+  ** a missing CF metadata table) is a broken store, not "no CF". */
+  for(int ns = 1; ns < NS; ns++){
+    int rc = kvstore_cf_open(kv, ns == 1 ? "cf1" : "cf2", &cfs[ns]);
+    if( rc != KVSTORE_OK && rc != KVSTORE_NOTFOUND ){
+      snprintf(why, nWhy, "cf_open(cf%d) rc=%d", ns, rc);
+      if( cfs[1] ) kvstore_cf_close(cfs[1]);
+      return 0;
+    }
+  }
+  s->cf1 = cfs[1] != 0;
+  s->cf2 = cfs[2] != 0;
   for(int ns = 0; ns < NS; ns++){
     if( ns && !cfs[ns] ) continue;
     KVIterator *it = NULL;
@@ -594,6 +605,22 @@ static int verify(const Cfg *cfg, const char *db, const Run *r, char *why, size_
   State got;
   if( !readState(kv, &got, why, nWhy) ){ kvstore_close(kv); return 0; }
   got.pw = pw;
+  /* Readable is not enough: the store must still take new column families
+  ** (a store without its CF metadata table reads fine but cannot). */
+  {
+    KVColumnFamily *probe = NULL;
+    rc = kvstore_cf_create(kv, "pl_probe", &probe);
+    if( rc != KVSTORE_OK ){
+      snprintf(why, nWhy, "store not usable: cf_create rc=%d", rc);
+      kvstore_close(kv); return 0;
+    }
+    kvstore_cf_close(probe);
+    rc = kvstore_cf_drop(kv, "pl_probe");
+    if( rc != KVSTORE_OK ){
+      snprintf(why, nWhy, "store not usable: cf_drop rc=%d", rc);
+      kvstore_close(kv); return 0;
+    }
+  }
   kvstore_close(kv);
 
   int last = r->nStates - 1;
