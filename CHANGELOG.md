@@ -4,6 +4,24 @@
 
 ### Fixed
 
+- **A power loss while `kvstore_open_v2` created a new store could leave it
+  unusable for good.** A new store was built with two commits: the default
+  column family, then the column-family list. If the power went between
+  them, the store opened and passed `kvstore_integrity_check`, but every
+  column-family call (`kvstore_cf_create`, `kvstore_cf_open`,
+  `kvstore_cf_list`, TTL puts) returned `KVSTORE_CORRUPT`. Both are now
+  created in one transaction. A store left in that state by an older
+  version is repaired on the next read-write open (the missing, empty
+  column-family list is added; data in the default column family is kept);
+  a read-only open of such a store returns `KVSTORE_READONLY` and asks for
+  one read-write open. Found by sqlitetopg's power-loss test of its state
+  store. `test_powerloss` missed it because it read `KVSTORE_CORRUPT` from
+  `kvstore_cf_open` as "no such column family"; it now accepts only `OK` or
+  `NOTFOUND`, and also checks that every recovered store can still create
+  and drop a column family. Regression test 14 in `test_regressions`
+  repairs a store made by 0.9.0 with the power cut at that point.
+- The internal rename used by the vector store's one-time CF-name migration
+  reported success even when its commit failed. It now returns the error.
 - On a damaged file whose column-family list stores a name length near
   2 GB, `kvstore_integrity_check` and `kvstore_cf_list` computed `4 +
   length` in a 32-bit `int`, which overflowed (undefined behaviour) before
