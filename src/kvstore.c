@@ -1827,6 +1827,11 @@ int kvstore_commit(KVStore *pKV){
     return KVSTORE_ERROR;
   }
 
+  /* Ending a read transaction: close the cached read cursors first, as
+  ** kvstore_begin does.  An open cursor keeps SQLite's read transaction --
+  ** and its old snapshot -- alive under inTrans==0, and the next write
+  ** transaction then fails (error 26, then KVSTORE_CORRUPT on the put). */
+  if( pKV->inTrans==1 ) kvstoreInvalidateReadCursors(pKV);
   /* Not kvstoreBtreeCommit: on failure the caller keeps the transaction
   ** and may retry the commit or roll back. */
   rc = sqlite3BtreeCommit(pKV->pBt);

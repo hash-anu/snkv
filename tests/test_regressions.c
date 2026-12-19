@@ -15,6 +15,7 @@
 **  8.  kvstore_close with dangling open iterator → no crash
 **  9.  kvstore_errmsg on NULL store → non-NULL string (no crash)
 ** 10.  kvstore_delete on nonexistent key → KVSTORE_NOTFOUND
+** 14.  begin(read) -> commit on a stale snapshot, then a write txn (two handles)
 */
 
 #include "kvstore.h"
@@ -457,6 +458,54 @@ static void test_cf_drop_does_not_break_siblings(void){
 }
 
 /*
+** Test 15: an explicit read transaction (begin(0) -> get -> commit) on a
+** handle whose snapshot is stale -- another handle wrote meanwhile -- must
+** not break the handle's next write transaction.  kvstore_commit used to end
+** the read without closing the cached read cursor, so SQLite's read (and its
+** old snapshot) stayed open under inTrans==0; the next begin(1) failed with
+** error 26 and the following put reported KVSTORE_CORRUPT.
+*/
+static void test_read_txn_commit_then_write(void){
+  printf("\nTest 15: read txn commit, then write, with a second handle\n");
+  const char *p = "reg15.db";
+  dbRemove(p);
+
+  KVStore *a = NULL, *b = NULL;
+  kvstore_open(p, &a, KVSTORE_JOURNAL_WAL);
+  kvstore_open(p, &b, KVSTORE_JOURNAL_WAL);
+  ASSERT("open both handles", a != NULL && b != NULL);
+  if(!a || !b){ kvstore_close(a); kvstore_close(b); dbRemove(p); return; }
+
+  ASSERT("a put", kvstore_put(a, "k0", 2, "v", 1) == KVSTORE_OK);
+  ASSERT("b put (a's snapshot is now stale)", kvstore_put(b, "q", 1, "v", 1) == KVSTORE_OK);
+
+  void *pv = NULL; int nv = 0;
+  ASSERT("a begin read", kvstore_begin(a, 0) == KVSTORE_OK);
+  ASSERT("a get in read txn", kvstore_get(a, "k0", 2, &pv, &nv) == KVSTORE_OK);
+  if(pv){ snkv_free(pv); pv = NULL; }
+  ASSERT("a commit read txn", kvstore_commit(a) == KVSTORE_OK);
+
+  ASSERT("a begin write", kvstore_begin(a, 1) == KVSTORE_OK);
+  ASSERT("a put in write txn", kvstore_put(a, "k1", 2, "v", 1) == KVSTORE_OK);
+  ASSERT("a commit write txn", kvstore_commit(a) == KVSTORE_OK);
+
+  /* a now sees b's write, and b sees a's after refreshing its snapshot */
+  ASSERT("a sees b's key", kvstore_get(a, "q", 1, &pv, &nv) == KVSTORE_OK);
+  if(pv){ snkv_free(pv); pv = NULL; }
+  kvstore_rollback(b);
+  ASSERT("b sees a's key", kvstore_get(b, "k1", 2, &pv, &nv) == KVSTORE_OK);
+  if(pv){ snkv_free(pv); pv = NULL; }
+
+  char *msg = NULL;
+  ASSERT("integrity ok", kvstore_integrity_check(a, &msg) == KVSTORE_OK);
+  if(msg) snkv_free(msg);
+
+  kvstore_close(b);
+  kvstore_close(a);
+  dbRemove(p);
+}
+
+/*
 ** Test 14: a store whose creation was interrupted by an older SNKV is
 ** repaired on the next read-write open.
 **
@@ -578,6 +627,7 @@ int main(void){
   test_kvstore_open_is_functional();
   test_cf_drop_does_not_break_siblings();
   test_interrupted_init_is_repaired();
+  test_read_txn_commit_then_write();
   printf("\n--- %d passed, %d failed ---\n", passed, failed);
   return (failed > 0) ? 1 : 0;
 }
